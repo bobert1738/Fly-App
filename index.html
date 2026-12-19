@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<title>Camera</title>
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Camera">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<link rel="icon" type="image/png" href="icons/icon-192.png">
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;overscroll-behavior:none;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none;touch-action:none}
+  video,canvas{position:fixed;inset:0;width:100%;height:100%}
+  video{object-fit:cover;background:#000}
+  #msg{position:fixed;inset:0;display:none;flex-direction:column;gap:18px;align-items:center;justify-content:center;
+    text-align:center;color:#fff;font:17px/1.4 -apple-system,system-ui,sans-serif;padding:32px;background:#000}
+  #msg.show{display:flex}
+  #msg button{font:600 17px -apple-system,system-ui,sans-serif;color:#000;background:#fff;border:0;
+    border-radius:999px;padding:14px 26px}
+  #why{opacity:.75;font-size:15px;max-width:30ch}
+</style>
+</head>
+<body>
+<video id="v" autoplay playsinline muted></video>
+<canvas id="c"></canvas>
+<div id="msg"><button id="go">Turn on camera</button><div id="why"></div></div>
+<script>
+(() => {
+'use strict';
+const DELAY_MS = 5000;   // wait after the tap
+const STAY_MS  = 3000;   // time on screen before it runs off
+
+// where the fly sits inside the cut-out photo
+const SPR = { cx: 205, cy: 150, len: 182, head: Math.atan2(95, -155), w: 370, h: 360,
+  // each leg: hip point in the photo, which half of the walking gait it belongs to, swing size
+  legs: [ { x: 140, y: 161, g: 0, a: 0.24 }, { x: 163, y: 138, g: 1, a: 0.30 }, { x: 168, y: 212, g: 1, a: 0.22 },
+          { x: 197, y: 207, g: 0, a: 0.26 }, { x: 232, y: 197, g: 1, a: 0.20 } ] };
+
+const qs = new URLSearchParams(location.search);
+const DEMO = qs.has('demo'), HOLD = qs.has('hold');
+const video = document.getElementById('v');
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const msg = document.getElementById('msg'), why = document.getElementById('why');
+const imgMul = new Image(), imgCol = new Image();
+imgMul.src = 'fly_mul.png'; imgCol.src = 'fly.png';
+let W = 0, H = 0, L = 60;
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  L = Math.max(46, Math.min(W, H) * 0.15);   // fly body length on screen
+}
+addEventListener('resize', resize); resize();
+
+/* ---------- live camera (back camera) ---------- */
+let stream = null, camOK = false, starting = false;
+function fail(text) { camOK = false; why.textContent = text; msg.classList.add('show'); }
+
+async function startCam() {
+  if (DEMO) { camOK = true; return; }
+  if (starting) return;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    fail('This browser can\u2019t use the camera here. Open the link in Safari itself (not inside another app), then add it to your Home Screen.');
+    return;
+  }
+  starting = true;
+  try {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } } });
+    } catch (e) {
+      if (e && (e.name === 'NotAllowedError' || e.name === 'SecurityError')) throw e;
+      stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    }
+    video.srcObject = stream;
+    await video.play();
+    camOK = true; msg.classList.remove('show');
+  } catch (e) {
+    const n = e && e.name;
+    fail(n === 'NotAllowedError'
+      ? 'Camera access was blocked. In Settings \u203a Apps \u203a Safari \u203a Camera choose Ask or Allow, then tap the button.'
+      : 'Couldn\u2019t start the camera' + (n ? ' (' + n + ')' : '') + '. Tap the button to try again.');
+  } finally { starting = false; }
+}
+document.getElementById('go').addEventListener('click', e => { e.stopPropagation(); startCam(); });
+
+function drawCamera() {
+  if (DEMO) { ctx.fillStyle = qs.get('demo') || '#c99a7c'; ctx.fillRect(0, 0, W, H); return; }
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!camOK || !vw || !vh) return;
+  const s = Math.max(W / vw, H / vh), dw = vw * s, dh = vh * s;   // same framing as object-fit: cover
+  try { ctx.drawImage(video, (W - dw) / 2, (H - dh) / 2, dw, dh); } catch (e) {}
+}
+
+/* ---------- state ---------- */
+// idle -> armed (5 s) -> in -> loiter -> out -> done (gone for good)
+let state = 'idle', tapAt = 0, shownAt = 0;
+const target = { x: 0, y: 0 };
+const bug = { x: 0, y: 0, h: 0, speed: 0, exitH: 0, turnTo: 0, nextTurn: 0, inSpeed: 0, wig: 0, phase: 0 };
+
+cv.addEventListener('pointerdown', e => {
+  e.preventDefault();
+  if (!camOK || state !== 'idle') return;
+  target.x = e.clientX; target.y = e.clientY;
+  tapAt = performance.now(); state = 'armed';
+}, { passive: false });
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') { state = 'idle'; startCam(); }
+});
+
+const angDiff = (a, b) => { let d = (a - b) % (Math.PI * 2); if (d > Math.PI) d -= Math.PI * 2; if (d < -Math.PI) d += Math.PI * 2; return d; };
+const offscreen = (x, y, m) => x < -m || x > W + m || y < -m || y > H + m;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function spawn(now) {
+  // start out of frame, in a random direction from the tapped spot
+  const a = Math.random() * Math.PI * 2, dx = Math.cos(a), dy = Math.sin(a);
+  let x = target.x, y = target.y;
+  while (!offscreen(x, y, L * 1.6)) { x += dx * 8; y += dy * 8; }
+  bug.x = x; bug.y = y;
+  bug.h = Math.atan2(target.y - y, target.x - x);
+  bug.speed = 0; bug.inSpeed = Math.hypot(target.x - x, target.y - y) / 0.95;
+  shownAt = now; state = 'in';
+}
+
+// flies move in quick dashes with tiny stops in between
+const dash = now => ((now - shownAt) % 330) < 235 ? 1 : 0;
+
+function update(now, dt) {
+  if (state === 'armed' && now - tapAt >= (DEMO ? 400 : DELAY_MS)) spawn(now);
+  if (state !== 'in' && state !== 'loiter' && state !== 'out') return;
+
+  let turn = 0;
+  if (state === 'in') {
+    const dx = target.x - bug.x, dy = target.y - bug.y, d = Math.hypot(dx, dy);
+    const want = Math.atan2(dy, dx) + Math.sin(now / 110) * 0.16;
+    turn = clamp(angDiff(want, bug.h), -7 * dt, 7 * dt);
+    const v = bug.inSpeed * Math.min(1, 0.3 + d / (L * 1.5)) * dash(now);
+    bug.speed += (v - bug.speed) * Math.min(1, dt * 22);
+    if (d < L * 0.15) { state = 'loiter'; bug.turnTo = bug.h; bug.nextTurn = now + 200; }
+  } else if (state === 'loiter') {
+    bug.speed += (0 - bug.speed) * Math.min(1, dt * 20);
+    if (now > bug.nextTurn) {                    // little twitchy turns and hops
+      bug.turnTo = bug.h + (Math.random() - 0.5) * 1.8;
+      bug.speed = L * (1 + Math.random() * 2);
+      bug.nextTurn = now + 300 + Math.random() * 500;
+    }
+    turn = clamp(angDiff(bug.turnTo, bug.h), -9 * dt, 9 * dt);
+    if (!HOLD && now - shownAt >= STAY_MS) { state = 'out'; bug.exitH = bug.h + (Math.random() - 0.5) * 1.6; }
+  } else {
+    const want = bug.exitH + Math.sin(now / 90) * 0.12;
+    turn = clamp(angDiff(want, bug.h), -8 * dt, 8 * dt);
+    bug.speed += (Math.max(W, H) * 1.7 - bug.speed) * Math.min(1, dt * 7);
+    if (offscreen(bug.x, bug.y, L * 1.8)) { state = DEMO ? 'idle' : 'done'; return; }
+  }
+  bug.h += turn;
+  bug.x += Math.cos(bug.h) * bug.speed * dt;
+  bug.y += Math.sin(bug.h) * bug.speed * dt;
+  const moving = Math.min(1, bug.speed / (L * 3) + Math.abs(turn) / Math.max(dt, 1e-3) / 6);
+  // legs step in time with the distance covered (and shuffle when it turns on the spot)
+  bug.phase += (bug.speed * dt / (L * 0.3) + Math.abs(turn) * 1.4) * Math.PI * 2;
+  bug.wig = Math.sin(bug.phase) * 0.035 * moving;   // body waggle while it runs
+}
+
+function drawFly() {
+  if (!imgMul.complete || !imgCol.complete || !imgMul.naturalWidth) return;
+  const s = L / SPR.len;
+  ctx.save();
+  ctx.translate(bug.x, bug.y); ctx.rotate(bug.h - SPR.head + bug.wig); ctx.scale(s, s);
+  const w = SPR.w, h = SPR.h;
+  // layer 0 of each image is the body; layers 1..n are the legs, each swung about its hip
+  for (let pass = 0; pass < 2; pass++) {
+    const img = pass ? imgCol : imgMul;
+    // multiply darkens the skin like the real fly + its shadow; then its own colour and shine go on top
+    ctx.globalCompositeOperation = pass ? 'source-over' : 'multiply';
+    SPR.legs.forEach((g, i) => {
+      ctx.save();
+      ctx.translate(g.x - SPR.cx, g.y - SPR.cy);
+      ctx.rotate(g.a * Math.sin(bug.phase + g.g * Math.PI));
+      ctx.drawImage(img, w * (i + 1), 0, w, h, -g.x, -g.y, w, h);
+      ctx.restore();
+    });
+    ctx.drawImage(img, 0, 0, w, h, -SPR.cx, -SPR.cy, w, h);
+  }
+  ctx.globalCompositeOperation = 'source-over';
+  ctx.restore();
+}
+
+/* ---------- loop ---------- */
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now;
+  update(now, dt);
+  ctx.clearRect(0, 0, W, H);
+  if (state === 'in' || state === 'loiter' || state === 'out') { drawCamera(); drawFly(); }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+startCam();
+if (DEMO) { target.x = W / 2; target.y = H / 2; tapAt = performance.now(); state = 'armed'; }
+
+if ('serviceWorker' in navigator && !DEMO) navigator.serviceWorker.register('sw.js').catch(() => {});
+})();
+</script>
+</body>
+</html>
